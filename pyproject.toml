@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-mas-m7a-cloud-adapter"
+version = "0.1.0"
+description = "三月七小助手（云游戏多账号覆写版）：按账号独立保存配置与云游戏浏览器目录，运行前自动覆盖并在结束后还原"
+readme = { file = "README.md", content-type = "text/markdown" }
+requires-python = ">=3.12,<3.13"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "nnnnooob" }]
+keywords = [
+  "auto-mas-plugin",
+  "auto-mas-id:m7a_cloud_adapter",
+]
+dependencies = [
+  "auto-mas-core>=5.10.0b3,<6",
+  "pyyaml>=6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/nnnnooob/auto-mas-plugin-m7a-cloud"
+Repository = "https://github.com/nnnnooob/auto-mas-plugin-m7a-cloud"
+Changelog = "https://github.com/nnnnooob/auto-mas-plugin-m7a-cloud/blob/main/CHANGELOG.md"
+Issues = "https://github.com/nnnnooob/auto-mas-plugin-m7a-cloud/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+m7a_cloud_adapter = [
+  "py.typed",
+  "auto_mas_icon.png",
+  "i18n/*.json",
+]

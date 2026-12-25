@@ -1,0 +1,191 @@
+"""Unit tests for m7a_cloud_adapter.profile_store and runner helpers."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+PKG_DIR = Path(__file__).resolve().parents[1] / "src" / "m7a_cloud_adapter"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+profile_store = _load_module("profile_store", PKG_DIR / "profile_store.py")
+runner = _load_module("runner", PKG_DIR / "runner.py")
+
+STASH_META_NAME = profile_store.STASH_META_NAME
+activate_account_profile = profile_store.activate_account_profile
+describe_profile_status = profile_store.describe_profile_status
+detect_m7a_layout = profile_store.detect_m7a_layout
+import_current_to_profile = profile_store.import_current_to_profile
+patch_cloud_config = profile_store.patch_cloud_config
+profile_paths = profile_store.profile_paths
+recover_stale_stash = profile_store.recover_stale_stash
+reset_browser_profile = profile_store.reset_browser_profile
+RunTarget = runner.RunTarget
+
+SAMPLE_YAML = """# March7th config
+cloud_game_enable: false # 是否启动云游戏
+browser_headless_enable: false # 无窗口
+browser_persistent_enable: false # 保存浏览器数据
+instance_name: 原始副本
+"""
+
+
+class TestProfileStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.m7a_dir = self.root / "March7th"
+        self.userdata = self.m7a_dir / "userdata"
+        self.userdata.mkdir(parents=True)
+        (self.userdata / "config.yaml").write_text(SAMPLE_YAML, encoding="utf-8")
+        (self.userdata / "browser").mkdir()
+        (self.userdata / "browser" / "cookies.txt").write_text("ORIG_COOKIE", encoding="utf-8")
+        self.profiles_base = self.root / "profiles"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_detect_layout_userdata_and_legacy(self) -> None:
+        layout = detect_m7a_layout(self.m7a_dir)
+        self.assertEqual(layout.mode, "userdata")
+        self.assertEqual(layout.config_file, self.userdata / "config.yaml")
+        self.assertEqual(layout.browser_dir, self.userdata / "browser")
+
+        legacy_dir = self.root / "LegacyM7A"
+        legacy_dir.mkdir()
+        (legacy_dir / "config.yaml").write_text("cloud_game_enable: false\n", encoding="utf-8")
+        legacy = detect_m7a_layout(legacy_dir)
+        self.assertEqual(legacy.mode, "legacy")
+        self.assertEqual(legacy.config_file, legacy_dir / "config.yaml")
+        self.assertEqual(legacy.browser_dir, legacy_dir / "3rdparty" / "WebBrowser" / "UserProfile")
+
+    def test_patch_cloud_config_preserves_comments(self) -> None:
+        patched = patch_cloud_config(SAMPLE_YAML, force_cloud=True, headless="true")
+        self.assertIn("cloud_game_enable: true # 是否启动云游戏", patched)
+        self.assertIn("browser_persistent_enable: true # 保存浏览器数据", patched)
+        self.assertIn("browser_headless_enable: true # 无窗口", patched)
+        self.assertIn("instance_name: 原始副本", patched)
+
+    def test_multi_account_isolation_and_save_back(self) -> None:
+        acc_a = profile_paths("script1", "acc_a", base_dir=self.profiles_base)
+        acc_b = profile_paths("script1", "acc_b", base_dir=self.profiles_base)
+
+        # Configure Account A interactively (save_back=True)
+        with activate_account_profile(self.m7a_dir, acc_a, save_back=True) as layout:
+            txt = layout.config_file.read_text(encoding="utf-8")
+            self.assertIn("cloud_game_enable: true", txt)
+            layout.config_file.write_text(txt.replace("原始副本", "大号副本"), encoding="utf-8")
+            (layout.browser_dir / "cookies.txt").write_text("COOKIE_A", encoding="utf-8")
+
+        # Original March7th state must be completely restored
+        self.assertIn("instance_name: 原始副本", (self.userdata / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual((self.userdata / "browser" / "cookies.txt").read_text(encoding="utf-8"), "ORIG_COOKIE")
+
+        # Configure Account B interactively (save_back=True)
+        with activate_account_profile(self.m7a_dir, acc_b, save_back=True) as layout:
+            txt = layout.config_file.read_text(encoding="utf-8")
+            layout.config_file.write_text(txt.replace("原始副本", "小号副本"), encoding="utf-8")
+            (layout.browser_dir / "cookies.txt").write_text("COOKIE_B", encoding="utf-8")
+
+        # Verify A and B profiles are completely isolated
+        self.assertIn("大号副本", acc_a.config_file.read_text(encoding="utf-8"))
+        self.assertEqual((acc_a.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "COOKIE_A")
+        self.assertIn("小号副本", acc_b.config_file.read_text(encoding="utf-8"))
+        self.assertEqual((acc_b.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "COOKIE_B")
+        self.assertEqual(describe_profile_status(acc_a), "已配置（含云游戏登录态）")
+
+    def test_scheduled_run_persists_cookies_and_restores_on_exception(self) -> None:
+        acc_a = profile_paths("script1", "acc_a", base_dir=self.profiles_base)
+        with activate_account_profile(self.m7a_dir, acc_a, save_back=True) as layout:
+            layout.config_file.write_text(
+                layout.config_file.read_text(encoding="utf-8").replace("原始副本", "定时号"),
+                encoding="utf-8",
+            )
+
+        with self.assertRaises(RuntimeError):
+            with activate_account_profile(self.m7a_dir, acc_a, save_back=False) as layout:
+                self.assertIn("定时号", layout.config_file.read_text(encoding="utf-8"))
+                # Simulate runtime temp edit to config.yaml (should NOT overwrite saved profile)
+                layout.config_file.write_text("temp_runtime_mutation: true\n", encoding="utf-8")
+                # Simulate Chromium refreshing cookie (MUST persist to acc_a.browser_dir)
+                (layout.browser_dir / "cookies.txt").write_text("REFRESHED_COOKIE_A", encoding="utf-8")
+                raise RuntimeError("simulated run failure")
+
+        # Original March7th restored
+        self.assertIn("原始副本", (self.userdata / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual((self.userdata / "browser" / "cookies.txt").read_text(encoding="utf-8"), "ORIG_COOKIE")
+        # Account A saved config preserved, refreshed cookie persisted
+        self.assertIn("定时号", acc_a.config_file.read_text(encoding="utf-8"))
+        self.assertEqual((acc_a.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "REFRESHED_COOKIE_A")
+
+    def test_stale_stash_recovery(self) -> None:
+        layout = detect_m7a_layout(self.m7a_dir)
+        layout.stash_dir.mkdir(parents=True)
+        (layout.stash_dir / "config.yaml").write_text("restored: true\n", encoding="utf-8")
+        (layout.stash_dir / "browser").mkdir()
+        (layout.stash_dir / "browser" / "cookies.txt").write_text("RECOVERED_ORIG", encoding="utf-8")
+        (layout.stash_dir / STASH_META_NAME).write_text(
+            json.dumps({"had_config": True, "had_browser": True, "mount_kind": "junction"}),
+            encoding="utf-8",
+        )
+        # Remove live files as if crashed mid-swap
+        layout.config_file.unlink()
+        (layout.browser_dir / "cookies.txt").unlink()
+        layout.browser_dir.rmdir()
+
+        recovered = recover_stale_stash(layout)
+        self.assertTrue(recovered)
+        self.assertEqual(layout.config_file.read_text(encoding="utf-8"), "restored: true\n")
+        self.assertEqual((layout.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "RECOVERED_ORIG")
+        self.assertFalse(layout.stash_dir.exists())
+
+    def test_import_and_reset_browser(self) -> None:
+        acc = profile_paths("script1", "acc_imp", base_dir=self.profiles_base)
+        import_current_to_profile(self.m7a_dir, acc, force_cloud=True, include_browser=True)
+        self.assertTrue(acc.config_file.is_file())
+        self.assertIn("cloud_game_enable: true", acc.config_file.read_text(encoding="utf-8"))
+        self.assertEqual((acc.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "ORIG_COOKIE")
+
+        reset_browser_profile(acc)
+        self.assertTrue(acc.browser_dir.is_dir())
+        self.assertEqual(list(acc.browser_dir.iterdir()), [])
+        self.assertTrue(acc.config_file.is_file())
+
+    def test_run_target_cli_args(self) -> None:
+        self.assertEqual(
+            RunTarget(kind="Task", task="routine").cli_args(),
+            ["routine", "--after-finish", "None", "--non-interactive", "--json"],
+        )
+        self.assertEqual(
+            RunTarget(kind="Workflow", workflow="周常流程").cli_args(),
+            ["--workflow-name", "周常流程", "--after-finish", "None", "--non-interactive", "--json"],
+        )
+
+    def test_read_browser_type_and_find_integrated_chrome(self) -> None:
+        cfg = self.userdata / "config.yaml"
+        cfg.write_text("browser_type: edge # comment\n", encoding="utf-8")
+        self.assertEqual(runner.read_browser_type(cfg), "edge")
+        cfg.write_text("browser_type: integrated\n", encoding="utf-8")
+        self.assertEqual(runner.read_browser_type(cfg), "integrated")
+
+        fake_chrome = self.m7a_dir / "3rdparty" / "WebBrowser" / "chrome" / "win64" / "140.0.7339.207" / "chrome.exe"
+        fake_chrome.parent.mkdir(parents=True)
+        fake_chrome.write_bytes(b"MZ")
+        self.assertEqual(runner.find_cloud_browser_exe(self.m7a_dir, "integrated"), fake_chrome)
+
+
+if __name__ == "__main__":
+    unittest.main()
