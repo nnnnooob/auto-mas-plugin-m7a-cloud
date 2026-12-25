@@ -46,7 +46,7 @@ instance_name: 原始副本
 class TestProfileStore(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.m7a_dir = self.root / "March7th"
         self.userdata = self.m7a_dir / "userdata"
         self.userdata.mkdir(parents=True)
