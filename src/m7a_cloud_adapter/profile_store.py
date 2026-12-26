@@ -177,6 +177,43 @@ def _is_reparse_or_link(path: Path) -> bool:
     return False
 
 
+def _detect_browser_kind(path: Path) -> Literal["none", "dir", "junction", "symlink"]:
+    if path.is_symlink():
+        return "symlink"
+    if _is_reparse_or_link(path):
+        return "junction"
+    if path.exists():
+        return "dir"
+    return "none"
+
+
+def _read_link_target(path: Path) -> str:
+    raw = os.readlink(path)
+    if sys.platform == "win32" and raw.startswith("\\\\?\\"):
+        if raw.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + raw[8:]
+        return raw[4:]
+    return raw
+
+
+def _restore_browser_link(
+    live_browser: Path,
+    target: str,
+    kind: Literal["junction", "symlink"],
+) -> None:
+    live_browser.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "junction" and sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(target, str(live_browser))
+        return
+    os.symlink(target, str(live_browser), target_is_directory=True)
+
+
+def _write_stash_meta(stash: Path, meta: dict[str, object]) -> None:
+    _atomic_write_text(stash / STASH_META_NAME, json.dumps(meta, ensure_ascii=False))
+
+
 def _remove_link_only(link_path: Path) -> None:
     """Remove a junction or symlink without touching any files inside its target."""
     if not link_path.exists() and not _is_reparse_or_link(link_path):
@@ -301,46 +338,149 @@ def _exclusive_install_lock(m7a_root: Path, timeout: float = 0.5) -> Iterator[No
 
 
 def recover_stale_stash(layout: M7ALayout) -> bool:
-    """Restore original March7th config/browser if a previous run crashed mid-overlay."""
+    """Restore original March7th config/browser if a previous run crashed mid-overlay.
+
+    Uses the transactional journal in ``meta.json`` to undo only steps that were
+    actually performed. If the journal is missing/corrupt on a non-empty stash,
+    or if a target path conflicts with an unexpected real file/directory, this
+    function preserves both the live path and the stash backup and raises
+    ``ProfileOverlayError`` instead of deleting user data.
+    """
     stash = layout.stash_dir
     meta_path = stash / STASH_META_NAME
     if not stash.exists():
         return False
 
-    meta: dict[str, object] = {}
-    if meta_path.is_file():
+    if not meta_path.is_file():
+        entries = list(stash.iterdir())
+        if not entries:
+            stash.rmdir()
+            return True
+        raise ProfileOverlayError(
+            f"检测到无事务记录的非空备份目录，已停止自动恢复以保护原数据：{stash}"
+        )
+
+    try:
+        loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ProfileOverlayError(
+            f"事务记录损坏，已停止自动恢复以保护原数据：{meta_path}"
+        ) from exc
+
+    if not isinstance(loaded, dict):
+        raise ProfileOverlayError(f"事务记录格式无效，已停止自动恢复：{meta_path}")
+    meta: dict[str, object] = loaded
+
+    version = meta.get("version", 1)
+    if version == 2:
+        had_config = bool(meta.get("had_config", False))
+        config_moved = bool(meta.get("config_moved", False))
+        config_written = bool(meta.get("config_written", False))
+        had_browser = bool(meta.get("had_browser", False))
+        browser_kind = str(meta.get("browser_kind", "none"))
+        browser_moved = bool(meta.get("browser_moved", False))
+        original_browser_target = str(meta.get("original_browser_target", ""))
+        mount_kind_raw = meta.get("mount_kind")
+        mount_kind = str(mount_kind_raw) if mount_kind_raw else ""
+        browser_mounted = bool(meta.get("browser_mounted", False))
+        account_browser_str = str(meta.get("account_browser", ""))
+    else:
+        if "had_config" not in meta or "had_browser" not in meta:
+            raise ProfileOverlayError(
+                f"旧版事务记录缺少关键字段，已停止自动恢复以保护原数据：{meta_path}"
+            )
+        had_config = bool(meta["had_config"])
+        config_moved = had_config and (stash / "config.yaml").is_file()
+        mount_kind_raw = meta.get("mount_kind")
+        mount_kind = str(mount_kind_raw) if mount_kind_raw else ""
+        config_written = (not had_config) and bool(mount_kind)
+        had_browser = bool(meta["had_browser"])
+        browser_kind = "dir" if had_browser else "none"
+        browser_moved = had_browser and (stash / "browser").exists()
+        original_browser_target = ""
+        browser_mounted = bool(mount_kind)
+        account_browser_str = str(meta.get("account_browser", ""))
+
+    errors: list[str] = []
+
+    # 1. Unmount live browser mount if we mounted one
+    if browser_mounted and mount_kind:
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            meta = {}
+            if mount_kind in ("junction", "symlink"):
+                if _is_reparse_or_link(layout.browser_dir):
+                    _remove_link_only(layout.browser_dir)
+                elif layout.browser_dir.exists():
+                    errors.append(
+                        f"浏览器挂载位置已被普通目录占用，拒绝移除以保护数据：{layout.browser_dir}"
+                    )
+            elif mount_kind == "move":
+                if layout.browser_dir.exists():
+                    if not account_browser_str:
+                        errors.append("缺少账号浏览器目标路径，无法回收 move 挂载目录")
+                    else:
+                        target = Path(account_browser_str)
+                        if target.exists():
+                            errors.append(
+                                f"账号浏览器目标目录已存在，拒绝覆盖：{target}"
+                            )
+                        else:
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(layout.browser_dir), str(target))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"卸载浏览器目录联接失败：{exc}")
 
-    mount_kind = str(meta.get("mount_kind", "junction"))
-    account_browser_str = str(meta.get("account_browser", ""))
-    had_config = bool(meta.get("had_config", (stash / "config.yaml").exists()))
-    had_browser = bool(meta.get("had_browser", (stash / "browser").exists()))
+    # 2. Restore original browser dir or original junction/symlink
+    if had_browser and browser_moved:
+        try:
+            if browser_kind == "dir":
+                stashed_browser = stash / "browser"
+                if not stashed_browser.exists():
+                    errors.append(f"原浏览器备份缺失：{stashed_browser}")
+                elif layout.browser_dir.exists() or _is_reparse_or_link(layout.browser_dir):
+                    errors.append(
+                        f"浏览器目标位置已被占用，已保留原备份于：{stashed_browser}"
+                    )
+                else:
+                    shutil.move(str(stashed_browser), str(layout.browser_dir))
+            elif browser_kind in ("junction", "symlink"):
+                if not original_browser_target:
+                    errors.append("原浏览器目录联接目标缺失，无法还原原联接")
+                elif layout.browser_dir.exists() or _is_reparse_or_link(layout.browser_dir):
+                    errors.append(
+                        f"浏览器目标位置已被占用，无法还原原目录联接：{layout.browser_dir}"
+                    )
+                else:
+                    _restore_browser_link(
+                        layout.browser_dir,
+                        original_browser_target,
+                        "junction" if browser_kind == "junction" else "symlink",
+                    )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"还原原浏览器目录失败：{exc}")
 
-    # Clean up live browser mount first
-    if mount_kind in ("junction", "symlink") and _is_reparse_or_link(layout.browser_dir):
-        _remove_link_only(layout.browser_dir)
-    elif mount_kind == "move" and account_browser_str and layout.browser_dir.exists():
-        target = Path(account_browser_str)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists():
-            shutil.move(str(layout.browser_dir), str(target))
-
-    # Restore original browser dir
-    stashed_browser = stash / "browser"
-    if had_browser and stashed_browser.exists():
-        if not layout.browser_dir.exists():
-            shutil.move(str(stashed_browser), str(layout.browser_dir))
-
-    # Restore original config.yaml
+    # 3. Restore original config.yaml (never delete user's untouched config)
     stashed_config = stash / "config.yaml"
-    if had_config and stashed_config.is_file():
-        layout.config_file.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(stashed_config), str(layout.config_file))
-    elif not had_config and layout.config_file.exists():
-        layout.config_file.unlink(missing_ok=True)
+    try:
+        if had_config and config_moved:
+            if not stashed_config.is_file():
+                errors.append(f"原配置备份缺失：{stashed_config}")
+            elif not config_written and layout.config_file.exists():
+                errors.append(
+                    f"目标配置位置已存在未预期文件，已保留原备份于：{stashed_config}"
+                )
+            else:
+                layout.config_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(stashed_config), str(layout.config_file))
+        elif not had_config and config_written:
+            layout.config_file.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"还原原 config.yaml 失败：{exc}")
+
+    if errors:
+        raise ProfileOverlayError("；".join(errors))
+
+    if (stash / "config.yaml").exists() or (stash / "browser").exists():
+        raise ProfileOverlayError(f"备份目录仍有未还原的用户文件，已保留：{stash}")
 
     shutil.rmtree(stash, ignore_errors=True)
     return True
@@ -439,27 +579,49 @@ def activate_account_profile(
         stash = layout.stash_dir
         stash.mkdir(parents=True, exist_ok=True)
         had_config = layout.config_file.is_file()
-        had_browser = layout.browser_dir.exists() or _is_reparse_or_link(layout.browser_dir)
-        mount_kind: Literal["junction", "symlink", "move"] | None = None
+        browser_kind = _detect_browser_kind(layout.browser_dir)
+        had_browser = browser_kind != "none"
+        original_browser_target = (
+            _read_link_target(layout.browser_dir)
+            if browser_kind in ("junction", "symlink")
+            else ""
+        )
+        meta: dict[str, object] = {
+            "version": 2,
+            "phase": "prepared",
+            "had_config": had_config,
+            "config_moved": False,
+            "config_written": False,
+            "had_browser": had_browser,
+            "browser_kind": browser_kind,
+            "browser_moved": False,
+            "original_browser_target": original_browser_target,
+            "mount_kind": None,
+            "browser_mounted": False,
+            "account_browser": str(profile.browser_dir),
+        }
+        _write_stash_meta(stash, meta)
 
         try:
             if had_config:
                 shutil.move(str(layout.config_file), str(stash / "config.yaml"))
+                meta["config_moved"] = True
+                _write_stash_meta(stash, meta)
+
             if had_browser:
-                if _is_reparse_or_link(layout.browser_dir):
+                if browser_kind in ("junction", "symlink"):
                     _remove_link_only(layout.browser_dir)
-                    had_browser = False
                 else:
                     shutil.move(str(layout.browser_dir), str(stash / "browser"))
+                meta["browser_moved"] = True
+                meta["phase"] = "stashed"
+                _write_stash_meta(stash, meta)
 
             mount_kind = _mount_browser_dir(layout.browser_dir, profile.browser_dir)
-            meta = {
-                "had_config": had_config,
-                "had_browser": had_browser,
-                "mount_kind": mount_kind,
-                "account_browser": str(profile.browser_dir),
-            }
-            _atomic_write_text(stash / STASH_META_NAME, json.dumps(meta, ensure_ascii=False))
+            meta["mount_kind"] = mount_kind
+            meta["browser_mounted"] = True
+            meta["phase"] = "mounted"
+            _write_stash_meta(stash, meta)
 
             account_yaml = profile.config_file.read_text(encoding="utf-8", errors="replace")
             patched_yaml = patch_cloud_config(
@@ -468,38 +630,24 @@ def activate_account_profile(
                 headless=headless,
             )
             _atomic_write_text(layout.config_file, patched_yaml)
+            meta["config_written"] = True
+            meta["phase"] = "active"
+            _write_stash_meta(stash, meta)
 
             yield layout
         finally:
             restore_errors: list[str] = []
             try:
-                if save_back and layout.config_file.is_file():
+                if save_back and meta["config_written"] and layout.config_file.is_file():
                     edited = layout.config_file.read_text(encoding="utf-8", errors="replace")
                     _atomic_write_text(profile.config_file, edited)
             except Exception as exc:  # noqa: BLE001
                 restore_errors.append(f"保存账号配置失败：{exc}")
 
             try:
-                if mount_kind is not None:
-                    _unmount_browser_dir(layout.browser_dir, profile.browser_dir, mount_kind)
+                recover_stale_stash(layout)
             except Exception as exc:  # noqa: BLE001
-                restore_errors.append(f"卸载浏览器目录联接失败：{exc}")
+                restore_errors.append(str(exc))
 
-            try:
-                if had_browser and (stash / "browser").exists() and not layout.browser_dir.exists():
-                    shutil.move(str(stash / "browser"), str(layout.browser_dir))
-            except Exception as exc:  # noqa: BLE001
-                restore_errors.append(f"还原原浏览器目录失败：{exc}")
-
-            try:
-                if had_config and (stash / "config.yaml").is_file():
-                    shutil.move(str(stash / "config.yaml"), str(layout.config_file))
-                elif not had_config and layout.config_file.exists():
-                    layout.config_file.unlink(missing_ok=True)
-            except Exception as exc:  # noqa: BLE001
-                restore_errors.append(f"还原原 config.yaml 失败：{exc}")
-
-            if not restore_errors:
-                shutil.rmtree(stash, ignore_errors=True)
-            else:
+            if restore_errors:
                 raise ProfileOverlayError("；".join(restore_errors))

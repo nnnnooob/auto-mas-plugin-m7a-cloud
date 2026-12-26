@@ -24,6 +24,7 @@ def _load_module(name: str, path: Path):
 profile_store = _load_module("profile_store", PKG_DIR / "profile_store.py")
 runner = _load_module("runner", PKG_DIR / "runner.py")
 
+ProfileOverlayError = profile_store.ProfileOverlayError
 STASH_META_NAME = profile_store.STASH_META_NAME
 activate_account_profile = profile_store.activate_account_profile
 describe_profile_status = profile_store.describe_profile_status
@@ -151,6 +152,102 @@ class TestProfileStore(unittest.TestCase):
         self.assertEqual(layout.config_file.read_text(encoding="utf-8"), "restored: true\n")
         self.assertEqual((layout.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "RECOVERED_ORIG")
         self.assertFalse(layout.stash_dir.exists())
+
+    def test_recover_empty_stash_preserves_original_config_and_browser(self) -> None:
+        layout = detect_m7a_layout(self.m7a_dir)
+        # Simulate crash immediately after creating empty stash_dir, before moving anything
+        layout.stash_dir.mkdir(parents=True)
+
+        recovered = recover_stale_stash(layout)
+        self.assertTrue(recovered)
+        self.assertFalse(layout.stash_dir.exists())
+        self.assertIn("instance_name: 原始副本", layout.config_file.read_text(encoding="utf-8"))
+        self.assertEqual((layout.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "ORIG_COOKIE")
+
+    def test_recover_occupied_browser_target_preserves_backup_and_target(self) -> None:
+        layout = detect_m7a_layout(self.m7a_dir)
+        layout.stash_dir.mkdir(parents=True)
+        (layout.stash_dir / "browser").mkdir()
+        (layout.stash_dir / "browser" / "cookies.txt").write_text("STASHED_ORIG", encoding="utf-8")
+        (layout.stash_dir / "config.yaml").write_text("restored: true\n", encoding="utf-8")
+        (layout.stash_dir / STASH_META_NAME).write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "phase": "active",
+                    "had_config": True,
+                    "config_moved": True,
+                    "config_written": True,
+                    "had_browser": True,
+                    "browser_kind": "dir",
+                    "browser_moved": True,
+                    "original_browser_target": "",
+                    "mount_kind": "junction",
+                    "browser_mounted": True,
+                    "account_browser": str(self.profiles_base / "acc_a" / "browser"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Target browser_dir is already occupied by a normal directory (not a junction)
+        (layout.browser_dir / "cookies.txt").write_text("OCCUPIED_DIR_DATA", encoding="utf-8")
+
+        with self.assertRaises(ProfileOverlayError):
+            recover_stale_stash(layout)
+
+        # Both the occupied live directory and the stashed original backup MUST be preserved
+        self.assertEqual((layout.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "OCCUPIED_DIR_DATA")
+        self.assertTrue((layout.stash_dir / "browser" / "cookies.txt").is_file())
+        self.assertEqual(
+            (layout.stash_dir / "browser" / "cookies.txt").read_text(encoding="utf-8"),
+            "STASHED_ORIG",
+        )
+
+    def test_recover_nonempty_stash_without_meta_stops_without_deleting(self) -> None:
+        layout = detect_m7a_layout(self.m7a_dir)
+        layout.stash_dir.mkdir(parents=True)
+        (layout.stash_dir / "browser").mkdir()
+        (layout.stash_dir / "browser" / "cookies.txt").write_text("UNKNOWN_BACKUP", encoding="utf-8")
+
+        with self.assertRaises(ProfileOverlayError):
+            recover_stale_stash(layout)
+
+        self.assertIn("instance_name: 原始副本", layout.config_file.read_text(encoding="utf-8"))
+        self.assertEqual((layout.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "ORIG_COOKIE")
+        self.assertEqual(
+            (layout.stash_dir / "browser" / "cookies.txt").read_text(encoding="utf-8"),
+            "UNKNOWN_BACKUP",
+        )
+
+    def test_original_browser_junction_is_preserved_and_restored(self) -> None:
+        # Replace default browser dir with an external junction/symlink
+        external_browser = self.root / "external_browser"
+        external_browser.mkdir()
+        (external_browser / "cookies.txt").write_text("EXTERNAL_ORIG", encoding="utf-8")
+        (self.userdata / "browser" / "cookies.txt").unlink()
+        (self.userdata / "browser").rmdir()
+
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(external_browser), str(self.userdata / "browser"))
+        else:
+            import os
+
+            os.symlink(str(external_browser), str(self.userdata / "browser"), target_is_directory=True)
+
+        acc_a = profile_paths("script1", "acc_junc", base_dir=self.profiles_base)
+        with activate_account_profile(self.m7a_dir, acc_a, save_back=True) as layout:
+            (layout.browser_dir / "cookies.txt").write_text("ACC_COOKIE", encoding="utf-8")
+
+        # Original junction/symlink must be restored pointing back to external_browser
+        self.assertTrue(profile_store._is_reparse_or_link(self.userdata / "browser"))
+        self.assertEqual(
+            Path(profile_store._read_link_target(self.userdata / "browser")).resolve(),
+            external_browser.resolve(),
+        )
+        self.assertEqual((self.userdata / "browser" / "cookies.txt").read_text(encoding="utf-8"), "EXTERNAL_ORIG")
+        self.assertEqual((acc_a.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "ACC_COOKIE")
 
     def test_import_and_reset_browser(self) -> None:
         acc = profile_paths("script1", "acc_imp", base_dir=self.profiles_base)
