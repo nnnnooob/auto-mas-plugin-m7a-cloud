@@ -196,6 +196,17 @@ def _read_link_target(path: Path) -> str:
     return raw
 
 
+def _same_resolved_path(path_a: str | Path, path_b: str | Path) -> bool:
+    if not path_a or not path_b:
+        return False
+    try:
+        return os.path.normcase(str(Path(path_a).resolve())) == os.path.normcase(
+            str(Path(path_b).resolve())
+        )
+    except OSError:
+        return os.path.normcase(str(path_a)) == os.path.normcase(str(path_b))
+
+
 def _restore_browser_link(
     live_browser: Path,
     target: str,
@@ -231,8 +242,11 @@ def _remove_link_only(link_path: Path) -> None:
     os.unlink(link_path)
 
 
-def _mount_browser_dir(live_browser: Path, account_browser: Path) -> Literal["junction", "symlink", "move"]:
-    """Mount account_browser at live_browser, preferring zero-copy NTFS junction on Windows."""
+def _try_link_browser_dir(
+    live_browser: Path,
+    account_browser: Path,
+) -> Literal["junction", "symlink"] | None:
+    """Try to mount account_browser at live_browser via NTFS junction or symlink."""
     account_browser.mkdir(parents=True, exist_ok=True)
     live_browser.parent.mkdir(parents=True, exist_ok=True)
 
@@ -243,13 +257,19 @@ def _mount_browser_dir(live_browser: Path, account_browser: Path) -> Literal["ju
             _winapi.CreateJunction(str(account_browser), str(live_browser))
             return "junction"
         except OSError:
-            pass
-    else:
-        try:
-            os.symlink(str(account_browser), str(live_browser), target_is_directory=True)
-            return "symlink"
-        except OSError:
-            pass
+            return None
+    try:
+        os.symlink(str(account_browser), str(live_browser), target_is_directory=True)
+        return "symlink"
+    except OSError:
+        return None
+
+
+def _mount_browser_dir(live_browser: Path, account_browser: Path) -> Literal["junction", "symlink", "move"]:
+    """Mount account_browser at live_browser, preferring zero-copy NTFS junction on Windows."""
+    linked = _try_link_browser_dir(live_browser, account_browser)
+    if linked is not None:
+        return linked
 
     # Fallback when junctions/symlinks are unavailable (e.g., FAT32/exFAT): copy/move.
     shutil.move(str(account_browser), str(live_browser))
@@ -340,11 +360,13 @@ def _exclusive_install_lock(m7a_root: Path, timeout: float = 0.5) -> Iterator[No
 def recover_stale_stash(layout: M7ALayout) -> bool:
     """Restore original March7th config/browser if a previous run crashed mid-overlay.
 
-    Uses the transactional journal in ``meta.json`` to undo only steps that were
-    actually performed. If the journal is missing/corrupt on a non-empty stash,
-    or if a target path conflicts with an unexpected real file/directory, this
-    function preserves both the live path and the stash backup and raises
-    ``ProfileOverlayError`` instead of deleting user data.
+    Uses the write-ahead transactional journal in ``meta.json`` together with
+    live path identity verification to undo every started or completed mutation.
+    Each completed recovery step is persisted back to ``meta.json`` so recovery
+    remains safely retryable after resolving a conflict. If state is ambiguous
+    or a target conflicts with an unexpected real file/directory, this function
+    preserves both the live path and the stash backup and raises
+    ``ProfileOverlayError``.
     """
     stash = layout.stash_dir
     meta_path = stash / STASH_META_NAME
@@ -369,20 +391,24 @@ def recover_stale_stash(layout: M7ALayout) -> bool:
 
     if not isinstance(loaded, dict):
         raise ProfileOverlayError(f"事务记录格式无效，已停止自动恢复：{meta_path}")
-    meta: dict[str, object] = loaded
+    meta: dict[str, object] = dict(loaded)
 
     version = meta.get("version", 1)
     if version == 2:
         had_config = bool(meta.get("had_config", False))
         config_moved = bool(meta.get("config_moved", False))
+        config_move_intent = bool(meta.get("config_move_intent", False))
         config_written = bool(meta.get("config_written", False))
+        config_write_intent = bool(meta.get("config_write_intent", False))
         had_browser = bool(meta.get("had_browser", False))
         browser_kind = str(meta.get("browser_kind", "none"))
         browser_moved = bool(meta.get("browser_moved", False))
+        browser_move_intent = bool(meta.get("browser_move_intent", False))
         original_browser_target = str(meta.get("original_browser_target", ""))
         mount_kind_raw = meta.get("mount_kind")
         mount_kind = str(mount_kind_raw) if mount_kind_raw else ""
         browser_mounted = bool(meta.get("browser_mounted", False))
+        browser_mount_intent = bool(meta.get("browser_mount_intent", False))
         account_browser_str = str(meta.get("account_browser", ""))
     else:
         if "had_config" not in meta or "had_browser" not in meta:
@@ -391,30 +417,78 @@ def recover_stale_stash(layout: M7ALayout) -> bool:
             )
         had_config = bool(meta["had_config"])
         config_moved = had_config and (stash / "config.yaml").is_file()
+        config_move_intent = False
         mount_kind_raw = meta.get("mount_kind")
         mount_kind = str(mount_kind_raw) if mount_kind_raw else ""
         config_written = (not had_config) and bool(mount_kind)
+        config_write_intent = False
         had_browser = bool(meta["had_browser"])
         browser_kind = "dir" if had_browser else "none"
         browser_moved = had_browser and (stash / "browser").exists()
+        browser_move_intent = False
         original_browser_target = ""
         browser_mounted = bool(mount_kind)
+        browser_mount_intent = False
         account_browser_str = str(meta.get("account_browser", ""))
+
+    def _persist_progress() -> None:
+        updated: dict[str, object] = {
+            "version": 2,
+            "phase": "recovering",
+            "had_config": had_config,
+            "config_moved": config_moved,
+            "config_move_intent": config_move_intent,
+            "config_written": config_written,
+            "config_write_intent": config_write_intent,
+            "had_browser": had_browser,
+            "browser_kind": browser_kind,
+            "browser_moved": browser_moved,
+            "browser_move_intent": browser_move_intent,
+            "original_browser_target": original_browser_target,
+            "mount_kind": mount_kind or None,
+            "browser_mounted": browser_mounted,
+            "browser_mount_intent": browser_mount_intent,
+            "account_browser": account_browser_str,
+        }
+        _write_stash_meta(stash, updated)
 
     errors: list[str] = []
 
-    # 1. Unmount live browser mount if we mounted one
-    if browser_mounted and mount_kind:
+    # 1. Unmount live browser mount if we mounted or intended to mount one
+    if browser_mounted or browser_mount_intent:
         try:
-            if mount_kind in ("junction", "symlink"):
-                if _is_reparse_or_link(layout.browser_dir):
+            if _is_reparse_or_link(layout.browser_dir):
+                live_target = _read_link_target(layout.browser_dir)
+                if account_browser_str and _same_resolved_path(live_target, account_browser_str):
                     _remove_link_only(layout.browser_dir)
-                elif layout.browser_dir.exists():
+                    browser_mounted = False
+                    browser_mount_intent = False
+                    mount_kind = ""
+                    _persist_progress()
+                elif (
+                    had_browser
+                    and browser_kind in ("junction", "symlink")
+                    and original_browser_target
+                    and _same_resolved_path(live_target, original_browser_target)
+                ):
+                    # Original link is still in place (crash happened before replacement)
+                    browser_mounted = False
+                    browser_mount_intent = False
+                    mount_kind = ""
+                    _persist_progress()
+                elif not account_browser_str and browser_mounted and mount_kind in ("junction", "symlink"):
+                    # Legacy v1 meta without account_browser recorded
+                    _remove_link_only(layout.browser_dir)
+                    browser_mounted = False
+                    browser_mount_intent = False
+                    mount_kind = ""
+                    _persist_progress()
+                else:
                     errors.append(
-                        f"浏览器挂载位置已被普通目录占用，拒绝移除以保护数据：{layout.browser_dir}"
+                        f"浏览器挂载位置的联接目标未知（{live_target}），已停止恢复以保护数据"
                     )
-            elif mount_kind == "move":
-                if layout.browser_dir.exists():
+            elif layout.browser_dir.exists():
+                if mount_kind == "move":
                     if not account_browser_str:
                         errors.append("缺少账号浏览器目标路径，无法回收 move 挂载目录")
                     else:
@@ -426,25 +500,59 @@ def recover_stale_stash(layout: M7ALayout) -> bool:
                         else:
                             target.parent.mkdir(parents=True, exist_ok=True)
                             shutil.move(str(layout.browser_dir), str(target))
+                            browser_mounted = False
+                            browser_mount_intent = False
+                            mount_kind = ""
+                            _persist_progress()
+                else:
+                    errors.append(
+                        f"浏览器挂载位置已被普通目录占用，拒绝移除以保护数据：{layout.browser_dir}"
+                    )
+            else:
+                # Mount was never created or was already removed
+                browser_mounted = False
+                browser_mount_intent = False
+                mount_kind = ""
+                _persist_progress()
         except Exception as exc:  # noqa: BLE001
             errors.append(f"卸载浏览器目录联接失败：{exc}")
 
     # 2. Restore original browser dir or original junction/symlink
-    if had_browser and browser_moved:
+    if had_browser and (browser_moved or browser_move_intent):
         try:
             if browser_kind == "dir":
                 stashed_browser = stash / "browser"
-                if not stashed_browser.exists():
-                    errors.append(f"原浏览器备份缺失：{stashed_browser}")
-                elif layout.browser_dir.exists() or _is_reparse_or_link(layout.browser_dir):
-                    errors.append(
-                        f"浏览器目标位置已被占用，已保留原备份于：{stashed_browser}"
-                    )
+                if stashed_browser.exists():
+                    if layout.browser_dir.exists() or _is_reparse_or_link(layout.browser_dir):
+                        errors.append(
+                            f"浏览器目标位置已被占用，已保留原备份于：{stashed_browser}"
+                        )
+                    else:
+                        shutil.move(str(stashed_browser), str(layout.browser_dir))
+                        browser_moved = False
+                        browser_move_intent = False
+                        _persist_progress()
+                elif (
+                    browser_move_intent
+                    and not browser_moved
+                    and layout.browser_dir.exists()
+                    and not _is_reparse_or_link(layout.browser_dir)
+                ):
+                    # Crash occurred before moving original browser dir
+                    browser_move_intent = False
+                    _persist_progress()
                 else:
-                    shutil.move(str(stashed_browser), str(layout.browser_dir))
+                    errors.append(f"原浏览器备份缺失：{stashed_browser}")
             elif browser_kind in ("junction", "symlink"):
                 if not original_browser_target:
                     errors.append("原浏览器目录联接目标缺失，无法还原原联接")
+                elif _is_reparse_or_link(layout.browser_dir) and _same_resolved_path(
+                    _read_link_target(layout.browser_dir), original_browser_target
+                ):
+                    # Original link is already in place
+                    browser_moved = False
+                    browser_move_intent = False
+                    _persist_progress()
                 elif layout.browser_dir.exists() or _is_reparse_or_link(layout.browser_dir):
                     errors.append(
                         f"浏览器目标位置已被占用，无法还原原目录联接：{layout.browser_dir}"
@@ -455,32 +563,58 @@ def recover_stale_stash(layout: M7ALayout) -> bool:
                         original_browser_target,
                         "junction" if browser_kind == "junction" else "symlink",
                     )
+                    browser_moved = False
+                    browser_move_intent = False
+                    _persist_progress()
         except Exception as exc:  # noqa: BLE001
             errors.append(f"还原原浏览器目录失败：{exc}")
 
     # 3. Restore original config.yaml (never delete user's untouched config)
     stashed_config = stash / "config.yaml"
     try:
-        if had_config and config_moved:
-            if not stashed_config.is_file():
-                errors.append(f"原配置备份缺失：{stashed_config}")
-            elif not config_written and layout.config_file.exists():
-                errors.append(
-                    f"目标配置位置已存在未预期文件，已保留原备份于：{stashed_config}"
-                )
+        if had_config and (config_moved or config_move_intent):
+            if stashed_config.is_file():
+                if not (config_written or config_write_intent) and layout.config_file.exists():
+                    errors.append(
+                        f"目标配置位置已存在未预期文件，已保留原备份于：{stashed_config}"
+                    )
+                else:
+                    layout.config_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(stashed_config), str(layout.config_file))
+                    config_moved = False
+                    config_move_intent = False
+                    config_written = False
+                    config_write_intent = False
+                    _persist_progress()
+            elif config_move_intent and not config_moved and layout.config_file.is_file():
+                # Crash occurred before moving original config.yaml
+                config_move_intent = False
+                _persist_progress()
             else:
-                layout.config_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(stashed_config), str(layout.config_file))
-        elif not had_config and config_written:
+                errors.append(f"原配置备份缺失：{stashed_config}")
+        elif not had_config and (config_written or config_write_intent):
             layout.config_file.unlink(missing_ok=True)
+            config_written = False
+            config_write_intent = False
+            _persist_progress()
     except Exception as exc:  # noqa: BLE001
         errors.append(f"还原原 config.yaml 失败：{exc}")
 
     if errors:
         raise ProfileOverlayError("；".join(errors))
 
-    if (stash / "config.yaml").exists() or (stash / "browser").exists():
-        raise ProfileOverlayError(f"备份目录仍有未还原的用户文件，已保留：{stash}")
+    still_pending = (
+        browser_mounted
+        or browser_mount_intent
+        or browser_moved
+        or browser_move_intent
+        or config_moved
+        or config_move_intent
+        or config_written
+        or config_write_intent
+    )
+    if still_pending or (stash / "config.yaml").exists() or (stash / "browser").exists():
+        raise ProfileOverlayError(f"备份目录仍有未完成恢复的状态或文件，已保留：{stash}")
 
     shutil.rmtree(stash, ignore_errors=True)
     return True
@@ -591,35 +725,55 @@ def activate_account_profile(
             "phase": "prepared",
             "had_config": had_config,
             "config_moved": False,
+            "config_move_intent": False,
             "config_written": False,
+            "config_write_intent": False,
             "had_browser": had_browser,
             "browser_kind": browser_kind,
             "browser_moved": False,
+            "browser_move_intent": False,
             "original_browser_target": original_browser_target,
             "mount_kind": None,
             "browser_mounted": False,
+            "browser_mount_intent": False,
             "account_browser": str(profile.browser_dir),
         }
         _write_stash_meta(stash, meta)
 
         try:
             if had_config:
+                meta["config_move_intent"] = True
+                _write_stash_meta(stash, meta)
                 shutil.move(str(layout.config_file), str(stash / "config.yaml"))
                 meta["config_moved"] = True
+                meta["config_move_intent"] = False
                 _write_stash_meta(stash, meta)
 
             if had_browser:
+                meta["browser_move_intent"] = True
+                _write_stash_meta(stash, meta)
                 if browser_kind in ("junction", "symlink"):
                     _remove_link_only(layout.browser_dir)
                 else:
                     shutil.move(str(layout.browser_dir), str(stash / "browser"))
                 meta["browser_moved"] = True
+                meta["browser_move_intent"] = False
                 meta["phase"] = "stashed"
                 _write_stash_meta(stash, meta)
 
-            mount_kind = _mount_browser_dir(layout.browser_dir, profile.browser_dir)
+            meta["browser_mount_intent"] = True
+            _write_stash_meta(stash, meta)
+            linked = _try_link_browser_dir(layout.browser_dir, profile.browser_dir)
+            if linked is not None:
+                mount_kind: Literal["junction", "symlink", "move"] = linked
+            else:
+                meta["mount_kind"] = "move"
+                _write_stash_meta(stash, meta)
+                shutil.move(str(profile.browser_dir), str(layout.browser_dir))
+                mount_kind = "move"
             meta["mount_kind"] = mount_kind
             meta["browser_mounted"] = True
+            meta["browser_mount_intent"] = False
             meta["phase"] = "mounted"
             _write_stash_meta(stash, meta)
 
@@ -629,8 +783,11 @@ def activate_account_profile(
                 force_cloud=force_cloud,
                 headless=headless,
             )
+            meta["config_write_intent"] = True
+            _write_stash_meta(stash, meta)
             _atomic_write_text(layout.config_file, patched_yaml)
             meta["config_written"] = True
+            meta["config_write_intent"] = False
             meta["phase"] = "active"
             _write_stash_meta(stash, meta)
 

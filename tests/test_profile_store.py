@@ -249,6 +249,156 @@ class TestProfileStore(unittest.TestCase):
         self.assertEqual((self.userdata / "browser" / "cookies.txt").read_text(encoding="utf-8"), "EXTERNAL_ORIG")
         self.assertEqual((acc_a.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "ACC_COOKIE")
 
+    def test_crash_after_removing_original_link_before_logging_moved(self) -> None:
+        """Crash window: original browser link removed, but meta.json still has browser_moved=False."""
+        external_browser = self.root / "external_orig_link"
+        external_browser.mkdir()
+        (external_browser / "cookies.txt").write_text("EXT_LINK_DATA", encoding="utf-8")
+        (self.userdata / "browser" / "cookies.txt").unlink()
+        (self.userdata / "browser").rmdir()
+
+        layout = detect_m7a_layout(self.m7a_dir)
+        layout.stash_dir.mkdir(parents=True)
+        (layout.stash_dir / "config.yaml").write_text("orig_cfg: true\n", encoding="utf-8")
+        layout.config_file.unlink()
+        link_kind = "junction" if sys.platform == "win32" else "symlink"
+        # Intent was logged BEFORE removing the original link; process crashed before browser_moved=True
+        (layout.stash_dir / STASH_META_NAME).write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "phase": "prepared",
+                    "had_config": True,
+                    "config_moved": True,
+                    "config_move_intent": False,
+                    "config_written": False,
+                    "config_write_intent": False,
+                    "had_browser": True,
+                    "browser_kind": link_kind,
+                    "browser_moved": False,
+                    "browser_move_intent": True,
+                    "original_browser_target": str(external_browser),
+                    "mount_kind": None,
+                    "browser_mounted": False,
+                    "browser_mount_intent": False,
+                    "account_browser": str(self.profiles_base / "acc_a" / "browser"),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        recovered = recover_stale_stash(layout)
+        self.assertTrue(recovered)
+        self.assertFalse(layout.stash_dir.exists())
+        self.assertEqual(layout.config_file.read_text(encoding="utf-8"), "orig_cfg: true\n")
+        self.assertTrue(profile_store._is_reparse_or_link(layout.browser_dir))
+        self.assertEqual(
+            Path(profile_store._read_link_target(layout.browser_dir)).resolve(),
+            external_browser.resolve(),
+        )
+        self.assertEqual((layout.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "EXT_LINK_DATA")
+
+    def test_crash_after_mounting_account_link_before_logging_mounted(self) -> None:
+        """Crash window: had_browser=False, account link created, crashed before browser_mounted=True."""
+        (self.userdata / "browser" / "cookies.txt").unlink()
+        (self.userdata / "browser").rmdir()
+
+        acc_a = profile_paths("script1", "acc_leak_check", base_dir=self.profiles_base)
+        acc_a.browser_dir.mkdir(parents=True)
+        (acc_a.browser_dir / "cookies.txt").write_text("ACC_A_SECRET", encoding="utf-8")
+
+        layout = detect_m7a_layout(self.m7a_dir)
+        layout.stash_dir.mkdir(parents=True)
+        (layout.stash_dir / "config.yaml").write_text("orig_cfg: true\n", encoding="utf-8")
+        layout.config_file.unlink()
+        # Mount intent logged BEFORE link creation; link succeeds; crash before browser_mounted=True
+        (layout.stash_dir / STASH_META_NAME).write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "phase": "stashed",
+                    "had_config": True,
+                    "config_moved": True,
+                    "config_move_intent": False,
+                    "config_written": False,
+                    "config_write_intent": False,
+                    "had_browser": False,
+                    "browser_kind": "none",
+                    "browser_moved": False,
+                    "browser_move_intent": False,
+                    "original_browser_target": "",
+                    "mount_kind": None,
+                    "browser_mounted": False,
+                    "browser_mount_intent": True,
+                    "account_browser": str(acc_a.browser_dir),
+                }
+            ),
+            encoding="utf-8",
+        )
+        linked = profile_store._try_link_browser_dir(layout.browser_dir, acc_a.browser_dir)
+        self.assertIsNotNone(linked)
+
+        recovered = recover_stale_stash(layout)
+        self.assertTrue(recovered)
+        self.assertFalse(layout.stash_dir.exists())
+        # Account A's link MUST be unmounted so live browser_dir does not leak Account A's session
+        self.assertFalse(layout.browser_dir.exists())
+        self.assertFalse(profile_store._is_reparse_or_link(layout.browser_dir))
+        # Account A's own stored cookies remain untouched
+        self.assertEqual((acc_a.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "ACC_A_SECRET")
+        self.assertEqual(layout.config_file.read_text(encoding="utf-8"), "orig_cfg: true\n")
+
+    def test_recover_retry_succeeds_after_browser_conflict_resolved(self) -> None:
+        """Recovery must persist completed steps so retrying after resolving a conflict succeeds."""
+        layout = detect_m7a_layout(self.m7a_dir)
+        layout.stash_dir.mkdir(parents=True)
+        (layout.stash_dir / "browser").mkdir()
+        (layout.stash_dir / "browser" / "cookies.txt").write_text("STASHED_ORIG", encoding="utf-8")
+        (layout.stash_dir / "config.yaml").write_text("restored_cfg: true\n", encoding="utf-8")
+        (layout.stash_dir / STASH_META_NAME).write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "phase": "active",
+                    "had_config": True,
+                    "config_moved": True,
+                    "config_move_intent": False,
+                    "config_written": True,
+                    "config_write_intent": False,
+                    "had_browser": True,
+                    "browser_kind": "dir",
+                    "browser_moved": True,
+                    "browser_move_intent": False,
+                    "original_browser_target": "",
+                    "mount_kind": "junction",
+                    "browser_mounted": True,
+                    "browser_mount_intent": False,
+                    "account_browser": str(self.profiles_base / "acc_a" / "browser"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        # First attempt hits an occupying normal directory at layout.browser_dir
+        (layout.browser_dir / "cookies.txt").write_text("OCCUPYING_DIR", encoding="utf-8")
+
+        with self.assertRaises(ProfileOverlayError):
+            recover_stale_stash(layout)
+
+        # Config was restored and persisted; browser backup & occupying dir are both intact
+        self.assertEqual(layout.config_file.read_text(encoding="utf-8"), "restored_cfg: true\n")
+        self.assertTrue((layout.stash_dir / "browser" / "cookies.txt").is_file())
+        self.assertEqual((layout.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "OCCUPYING_DIR")
+
+        # User resolves the conflict by removing the occupying directory, then retries recovery
+        (layout.browser_dir / "cookies.txt").unlink()
+        layout.browser_dir.rmdir()
+
+        recovered = recover_stale_stash(layout)
+        self.assertTrue(recovered)
+        self.assertFalse(layout.stash_dir.exists())
+        self.assertEqual((layout.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "STASHED_ORIG")
+        self.assertEqual(layout.config_file.read_text(encoding="utf-8"), "restored_cfg: true\n")
+
     def test_import_and_reset_browser(self) -> None:
         acc = profile_paths("script1", "acc_imp", base_dir=self.profiles_base)
         import_current_to_profile(self.m7a_dir, acc, force_cloud=True, include_browser=True)
