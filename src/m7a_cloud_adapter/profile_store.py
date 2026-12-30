@@ -17,6 +17,8 @@ import threading
 import time
 from typing import Literal
 
+import yaml
+
 _LOCKS_GUARD = threading.Lock()
 _INSTALL_LOCKS: dict[str, threading.Lock] = {}
 
@@ -130,6 +132,46 @@ def _set_yaml_scalar(yaml_text: str, key: str, value: str) -> str:
         return pattern.sub(_replace, yaml_text, count=1)
     sep = "" if not yaml_text or yaml_text.endswith("\n") else "\n"
     return f"{yaml_text}{sep}{key}: {value}\n"
+
+
+def _read_yaml_scalar_raw(yaml_text: str, key: str) -> str | None:
+    """Read the raw value of an active top-level YAML key (excluding trailing comment)."""
+    active_pattern = re.compile(
+        rf"^{re.escape(key)}[ \t]*:[ \t]*([^#\r\n]*)(?:#.*)?$",
+        re.MULTILINE,
+    )
+    match = active_pattern.search(yaml_text)
+    if not match:
+        return None
+    val = match.group(1).strip()
+    return val if val else None
+
+
+def _is_valid_yaml_mapping(yaml_text: str) -> bool:
+    if not yaml_text or not yaml_text.strip():
+        return False
+    try:
+        parsed = yaml.safe_load(yaml_text)
+    except yaml.YAMLError:
+        return False
+    return isinstance(parsed, dict) and len(parsed) > 0
+
+
+def _prepare_save_back_yaml(
+    live_text: str,
+    original_profile_text: str,
+    *,
+    preserve_keys: tuple[str, ...] = (),
+) -> str | None:
+    """Validate live config.yaml and restore any temporary per-run overrides before saving back."""
+    if not _is_valid_yaml_mapping(live_text):
+        return None
+    out = live_text
+    for key in preserve_keys:
+        orig_val = _read_yaml_scalar_raw(original_profile_text, key)
+        if orig_val is not None:
+            out = _set_yaml_scalar(out, key, orig_val)
+    return out
 
 
 def patch_cloud_config(
@@ -695,13 +737,17 @@ def activate_account_profile(
     force_cloud: bool = True,
     headless: Literal["inherit", "true", "false"] = "inherit",
     save_back: bool = False,
+    preserve_overrides: bool = False,
 ) -> Iterator[M7ALayout]:
     """Overlay an account's config.yaml + isolated browser directory onto March7th, then restore cleanly.
 
-    - ``save_back=True``: copies the modified live ``config.yaml`` back to ``profile.config_file`` on exit
-      (used during interactive configuration sessions).
+    - ``save_back=True, preserve_overrides=False``: saves the modified live ``config.yaml`` back to
+      ``profile.config_file`` on exit (used during interactive configuration sessions).
+    - ``save_back=True, preserve_overrides=True``: saves runtime state updates (e.g., weekly/monthly
+      task timestamps written by March7th) back to ``profile.config_file`` after YAML validation, while
+      restoring any temporary per-run overrides (``headless`` / ``force_cloud``) to their original values.
     - ``save_back=False``: keeps ``profile.config_file`` unchanged while browser cookies written via the
-      junction persist directly in ``profile.browser_dir`` (used during scheduled runs).
+      junction persist directly in ``profile.browser_dir``.
     """
     root = Path(m7a_root).resolve()
     layout = detect_m7a_layout(root)
@@ -797,7 +843,21 @@ def activate_account_profile(
             try:
                 if save_back and meta["config_written"] and layout.config_file.is_file():
                     edited = layout.config_file.read_text(encoding="utf-8", errors="replace")
-                    _atomic_write_text(profile.config_file, edited)
+                    override_keys: list[str] = []
+                    if preserve_overrides:
+                        if force_cloud:
+                            override_keys.extend(
+                                ["cloud_game_enable", "browser_persistent_enable"]
+                            )
+                        if headless in ("true", "false"):
+                            override_keys.append("browser_headless_enable")
+                    prepared = _prepare_save_back_yaml(
+                        edited,
+                        account_yaml,
+                        preserve_keys=tuple(override_keys),
+                    )
+                    if prepared is not None:
+                        _atomic_write_text(profile.config_file, prepared)
             except Exception as exc:  # noqa: BLE001
                 restore_errors.append(f"保存账号配置失败：{exc}")
 

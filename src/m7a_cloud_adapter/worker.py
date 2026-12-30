@@ -188,7 +188,8 @@ class M7ACloudWorker(AutoProxyWorker):
                 profile,
                 force_cloud=cfg.info.force_cloud,
                 headless=cfg.info.headless,
-                save_back=False,
+                save_back=True,
+                preserve_overrides=True,
             ):
                 await self._push_line(
                     f"[M7ACloud] 已覆写 config.yaml 并挂载云游戏浏览器目录，开始执行{target.describe()}"

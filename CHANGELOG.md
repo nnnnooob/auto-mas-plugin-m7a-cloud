@@ -1,5 +1,12 @@
 # 更新日志
 
+## [0.1.3] - 2026-12-30
+
+### 修复
+- 修复定时任务运行结束后未回写 `config.yaml` 导致三月七每周/每月任务时间戳（如 `echo_of_war_timestamp`、`weekly_divergent_timestamp`、`asset_ember_special_pass_timestamp` 等）丢失、每天重复执行周常与月常任务的问题。
+- 新增受保护的运行态回写机制（`save_back=True, preserve_overrides=True`）：回写前使用 `yaml.safe_load` 校验配置文件合法性防止空文件或损坏文件污染快照，并自动还原单次运行临时覆写的 `browser_headless_enable` / `cloud_game_enable` / `browser_persistent_enable` 开关。
+- 新增周期任务时间戳持久化、临时覆写项不污染及损坏配置保护回归测试。
+
 ## [0.1.2] - 2026-12-26
 
 ### 修复

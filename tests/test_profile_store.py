@@ -399,6 +399,80 @@ class TestProfileStore(unittest.TestCase):
         self.assertEqual((layout.browser_dir / "cookies.txt").read_text(encoding="utf-8"), "STASHED_ORIG")
         self.assertEqual(layout.config_file.read_text(encoding="utf-8"), "restored_cfg: true\n")
 
+    def test_scheduled_run_save_back_persists_timestamps_and_preserves_overrides(self) -> None:
+        """Scheduled runs must persist March7th weekly/monthly timestamps without polluting temp overrides."""
+        acc = profile_paths("script1", "acc_weekly", base_dir=self.profiles_base)
+        acc.root.mkdir(parents=True, exist_ok=True)
+        acc.browser_dir.mkdir(parents=True, exist_ok=True)
+        acc.config_file.write_text(
+            (
+                "cloud_game_enable: false # 云游戏\n"
+                "browser_persistent_enable: false # 持久化\n"
+                "browser_headless_enable: false # 无窗口\n"
+                "echo_of_war_timestamp: 0 # 历战余响\n"
+                "asset_ember_special_pass_timestamp: 0 # 星轨专票\n"
+            ),
+            encoding="utf-8",
+        )
+
+        with activate_account_profile(
+            self.m7a_dir,
+            acc,
+            force_cloud=True,
+            headless="true",
+            save_back=True,
+            preserve_overrides=True,
+        ) as layout:
+            live = layout.config_file.read_text(encoding="utf-8")
+            self.assertIn("cloud_game_enable: true", live)
+            self.assertIn("browser_persistent_enable: true", live)
+            self.assertIn("browser_headless_enable: true", live)
+            # Simulate March7th updating weekly & monthly task timestamps during run
+            updated = live.replace("echo_of_war_timestamp: 0", "echo_of_war_timestamp: 1798600000").replace(
+                "asset_ember_special_pass_timestamp: 0",
+                "asset_ember_special_pass_timestamp: 1798600001",
+            )
+            layout.config_file.write_text(updated, encoding="utf-8")
+
+        # Original March7th config restored
+        self.assertIn("instance_name: 原始副本", (self.userdata / "config.yaml").read_text(encoding="utf-8"))
+        # Account snapshot keeps updated timestamps AND original pre-override switches
+        saved = acc.config_file.read_text(encoding="utf-8")
+        self.assertIn("echo_of_war_timestamp: 1798600000", saved)
+        self.assertIn("asset_ember_special_pass_timestamp: 1798600001", saved)
+        self.assertIn("browser_headless_enable: false", saved)
+        self.assertIn("cloud_game_enable: false", saved)
+        self.assertIn("browser_persistent_enable: false", saved)
+
+    def test_save_back_ignores_corrupt_or_empty_live_config(self) -> None:
+        """Corrupt or empty live config.yaml on crash must not overwrite a valid account snapshot."""
+        acc = profile_paths("script1", "acc_corrupt", base_dir=self.profiles_base)
+        acc.root.mkdir(parents=True, exist_ok=True)
+        acc.browser_dir.mkdir(parents=True, exist_ok=True)
+        acc.config_file.write_text("echo_of_war_timestamp: 12345\n", encoding="utf-8")
+
+        with activate_account_profile(
+            self.m7a_dir,
+            acc,
+            force_cloud=True,
+            save_back=True,
+            preserve_overrides=True,
+        ) as layout:
+            layout.config_file.write_text("", encoding="utf-8")
+
+        self.assertEqual(acc.config_file.read_text(encoding="utf-8"), "echo_of_war_timestamp: 12345\n")
+
+        with activate_account_profile(
+            self.m7a_dir,
+            acc,
+            force_cloud=True,
+            save_back=True,
+            preserve_overrides=True,
+        ) as layout:
+            layout.config_file.write_text(":::invalid_yaml: [unclosed\n", encoding="utf-8")
+
+        self.assertEqual(acc.config_file.read_text(encoding="utf-8"), "echo_of_war_timestamp: 12345\n")
+
     def test_import_and_reset_browser(self) -> None:
         acc = profile_paths("script1", "acc_imp", base_dir=self.profiles_base)
         import_current_to_profile(self.m7a_dir, acc, force_cloud=True, include_browser=True)
